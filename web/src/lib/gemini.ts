@@ -20,10 +20,82 @@ function genAI(): GoogleGenerativeAI {
   return _genAI
 }
 
-// Gemini model slug. `gemini-flash-latest` is an alias Google keeps pointed at
-// the current stable Flash model — pinned slugs like `gemini-2.5-flash` get cut
-// off for new API keys ("no longer available to new users"). Override via env.
-const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-flash-latest'
+// --- Gemini on the FREE tier: model fallback chain ----------------------------
+// The free tier is the production setup now, and it is flaky in two ways we saw
+// live: individual models return 503 "high demand" or hang for 20s+, and each
+// model has its own small per-minute/per-day quota (429). So every Gemini call
+// walks this chain: try a model with a SHORT per-attempt timeout, and on any
+// failure (busy, quota, hang, 404 retired, bad JSON) move to the next model
+// instead of waiting out one stuck request. Spreading across models also
+// spreads the load over several separate free quotas.
+//
+// Order = fast + reliable first (probed on the free key, Dec 2026). GEMINI_MODEL
+// (env) is tried first if set. Avoid `gemini-flash-latest` (hung) and the 2.5
+// family (retired for new keys); 3.7/3.8 have no free quota.
+const GEMINI_FALLBACKS = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3.6-flash',
+  'gemini-flash-lite-latest',
+]
+
+function geminiChain(): string[] {
+  return [...new Set([process.env.GEMINI_MODEL, ...GEMINI_FALLBACKS].filter((m): m is string => Boolean(m)))]
+}
+
+// Auth/permission or malformed-request errors fail the same way on every model,
+// so stop rather than burn the rest of the chain (and its quota) on them.
+function isFatalGeminiError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err)
+  return /\[(400|401|403) |API key not valid|PERMISSION_DENIED|GEMINI_API_KEY is not set/i.test(msg)
+}
+
+type GenConfig = NonNullable<Parameters<GoogleGenerativeAI['getGenerativeModel']>[0]['generationConfig']>
+type Contents = Parameters<ReturnType<GoogleGenerativeAI['getGenerativeModel']>['generateContent']>[0]
+
+/**
+ * Run one Gemini request across the fallback chain and return the parsed result.
+ * `parse` runs INSIDE the attempt, so a model that answers with broken JSON also
+ * falls through to the next one. Stops when `budgetMs` is spent, keeping the
+ * whole call inside the route's 60s serverless window.
+ */
+async function geminiWithFallback<T>(opts: {
+  label: string
+  systemInstruction: string
+  generationConfig: GenConfig
+  contents: Contents
+  parse: (text: string) => T
+  perAttemptMs: number
+  budgetMs: number
+}): Promise<T> {
+  const started = Date.now()
+  let lastErr: unknown = new Error(`${opts.label}: no Gemini model attempted`)
+  for (const name of geminiChain()) {
+    const remaining = opts.budgetMs - (Date.now() - started)
+    if (remaining < 1_500) break
+    try {
+      const model = genAI().getGenerativeModel({
+        model: name,
+        generationConfig: opts.generationConfig,
+        systemInstruction: opts.systemInstruction,
+      })
+      const result = await withTimeout(
+        model.generateContent(opts.contents),
+        Math.min(opts.perAttemptMs, remaining),
+        `${opts.label} (${name})`,
+      )
+      return opts.parse(result.response.text())
+    } catch (err) {
+      lastErr = err
+      if (isFatalGeminiError(err)) throw err
+      console.warn(
+        `[gemini] ${opts.label} failed on ${name}, trying next model:`,
+        (err instanceof Error ? err.message : String(err)).slice(0, 160),
+      )
+    }
+  }
+  throw lastErr
+}
 
 // OpenRouter (OpenAI-compatible) — used for outfit composition when a key is set.
 // Swap the LLM by changing OPENROUTER_MODEL (any slug from openrouter.ai/models).
@@ -129,24 +201,22 @@ export async function extractAttributes(
 }
 
 async function extractViaGemini(imageBuffer: Buffer, mimeType: string): Promise<ItemAttributes> {
-  const model = genAI().getGenerativeModel({
-    model: GEMINI_MODEL,
+  const a = await geminiWithFallback({
+    label: 'tagging',
+    systemInstruction: SYSTEM,
     generationConfig: {
       responseMimeType: 'application/json',
       responseSchema: attributeSchema,
       temperature: 0.2,
     },
-    systemInstruction: SYSTEM,
-  })
-  const result = await withTimeout(
-    model.generateContent([
+    contents: [
       { inlineData: { mimeType, data: imageBuffer.toString('base64') } },
       { text: 'Extract the attributes of this clothing item.' },
-    ]),
-    LLM_TIMEOUT_MS,
-    'Gemini tagging',
-  )
-  const a = parseJsonOrThrow<ItemAttributes>(result.response.text(), 'tagging')
+    ],
+    parse: (text) => parseJsonOrThrow<ItemAttributes>(text, 'tagging'),
+    perAttemptMs: 15_000,
+    budgetMs: 40_000,
+  })
   // Default to accepting: a missing flag must never block a real upload.
   a.is_clothing = a.is_clothing !== false
   return a
@@ -533,21 +603,19 @@ async function composeViaGemini(
   candidates: OutfitCandidate[],
   ctx: ComposeCtx,
 ): Promise<ComposedOutfit[]> {
-  const model = genAI().getGenerativeModel({
-    model: GEMINI_MODEL,
+  const parsed = await geminiWithFallback({
+    label: 'stylist',
+    systemInstruction: COMPOSE_SYSTEM,
     generationConfig: {
       responseMimeType: 'application/json',
       responseSchema: outfitSchema,
       temperature: 0.4, // a little variety across the 2-3 looks; items stay constrained
     },
-    systemInstruction: COMPOSE_SYSTEM,
+    contents: composePrompt(candidates, ctx),
+    parse: (text) => parseJsonOrThrow<{ outfits: ComposedOutfit[] }>(text, 'stylist'),
+    perAttemptMs: 15_000,
+    budgetMs: 40_000,
   })
-  const result = await withTimeout(
-    model.generateContent(composePrompt(candidates, ctx)),
-    LLM_TIMEOUT_MS,
-    'Gemini stylist',
-  )
-  const parsed = parseJsonOrThrow<{ outfits: ComposedOutfit[] }>(result.response.text(), 'stylist')
   return parsed.outfits ?? []
 }
 
@@ -631,13 +699,15 @@ export async function classifyOccasion(text: string): Promise<Occasion> {
       )
     }
   }
-  const model = genAI().getGenerativeModel({
-    model: GEMINI_MODEL,
-    generationConfig: { responseMimeType: 'application/json', temperature: 0 },
+  return geminiWithFallback({
+    label: 'occasion',
     systemInstruction: OCCASION_SYSTEM,
+    generationConfig: { responseMimeType: 'application/json', temperature: 0 },
+    contents: prompt,
+    parse: parseOccasion,
+    perAttemptMs: 4_000,
+    budgetMs: OCCASION_TIMEOUT_MS,
   })
-  const result = await withTimeout(model.generateContent(prompt), OCCASION_TIMEOUT_MS, 'Gemini occasion')
-  return parseOccasion(result.response.text())
 }
 
 function parseOccasion(text: string): Occasion {

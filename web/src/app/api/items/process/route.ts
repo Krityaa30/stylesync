@@ -69,13 +69,31 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: 'Unsupported or invalid image file' }, { status: 415 })
     }
 
+    // 1b. Work on a downsized copy. Phone photos are 3-12 MB; sending them whole
+    //     wastes free-tier tokens, slows every call, and a 15 MB upload would
+    //     blow Gemini's ~20 MB inline-request limit once base64-encoded. 1280px
+    //     is plenty for tagging. EXIF rotation is applied here too. If sharp
+    //     can't decode it (some HEIC builds), carry on with the original bytes.
+    let work: Buffer = rawImage
+    let workType: string = mimeType
+    try {
+      work = await sharp(rawImage)
+        .rotate()
+        .resize({ width: 1280, height: 1280, fit: 'inside', withoutEnlargement: true })
+        .jpeg({ quality: 85 })
+        .toBuffer()
+      workType = 'image/jpeg'
+    } catch (e) {
+      console.warn('items/process: could not downsize, using original:', e instanceof Error ? e.message : e)
+    }
+
     // 2. Tag the RAW photo first. This doubles as the "is it clothing?" gate, and
     //    it runs BEFORE nano banana on purpose: generation is the expensive step
     //    (~$0.04/image), so a selfie or a photo of the cat must be rejected
     //    before we pay for it. The tagger prompt already focuses on the single
     //    main garment and ignores body/background. These tags are the fallback;
     //    step 3b re-tags the clean product shot when generation succeeds.
-    const gateAttrs = await extractAttributes(rawImage, mimeType)
+    const gateAttrs = await extractAttributes(work, workType)
 
     // Gate: if the vision model decided this isn't a wearable item, reject it and
     // remove the raw upload so a stray photo doesn't leave an orphan behind.
@@ -93,21 +111,24 @@ export async function POST(req: Request) {
     }
 
     // 3. Extraction: nano banana regenerates a clean product photo of the
-    //    garment. If generation fails, fall back to the user's raw photo
-    //    (normalised to PNG, EXIF-rotated) so an upload never breaks — worst
-    //    case the stored image is the as-worn photo until it's re-processed.
-    let cleanedImage: Buffer
+    //    garment. It needs OPENROUTER_API_KEY — the free Gemini tier has no
+    //    image-generation quota (429), so without that key we skip it outright
+    //    and store the user's own photo (downsized, EXIF-rotated, as PNG). Same
+    //    fallback if generation fails, so an upload never breaks over it.
+    let cleanedImage: Buffer | null = null
     let generated = false
-    try {
-      cleanedImage = await generateProductImage(rawImage, mimeType)
-      generated = true
-    } catch (e) {
-      console.warn(
-        'nano banana extraction failed, using raw photo:',
-        e instanceof Error ? e.message : e,
-      )
-      cleanedImage = await sharp(rawImage).rotate().png().toBuffer()
+    if (process.env.OPENROUTER_API_KEY) {
+      try {
+        cleanedImage = await generateProductImage(work, workType)
+        generated = true
+      } catch (e) {
+        console.warn(
+          'nano banana extraction failed, using raw photo:',
+          e instanceof Error ? e.message : e,
+        )
+      }
     }
+    if (!cleanedImage) cleanedImage = await sharp(work).rotate().png().toBuffer()
 
     // 3b. Re-tag the clean product shot. With the body, background and stray
     //     garments (e.g. leggings) gone, the tagger reads the garment far more
