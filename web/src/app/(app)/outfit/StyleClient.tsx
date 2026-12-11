@@ -71,8 +71,15 @@ export function StyleClient({
   // from, it only stops the very next shuffle handing back what you just rejected.
   const rejected = useRef<string[][]>([])
 
+  const lastReq = useRef<{ occasion: string; styleQuery?: string }>({ occasion: 'casual' })
+
   const fetchLooks = useCallback(
-    async (occasion: string, styleQuery?: string, daily = false): Promise<Look[]> => {
+    async (
+      occasion: string,
+      styleQuery?: string,
+      daily = false,
+      inferOccasion = false,
+    ): Promise<Look[]> => {
       // daily: ask for today's canonical pick. The server reuses the one already
       // generated today (keyed off the user's LOCAL midnight, so the look turns
       // over at their midnight rather than UTC's) instead of composing a new one
@@ -86,6 +93,8 @@ export function StyleClient({
           occasion,
           season: seasonNow(),
           styleQuery,
+          // A typed prompt: the server asks the AI which occasion this really is.
+          ...(inferOccasion ? { inferOccasion: true } : {}),
           // The daily pick is one canonical look — session skips don't apply to it.
           ...(daily
             ? { mode: 'daily', dayStart: dayStart.toISOString() }
@@ -96,6 +105,11 @@ export function StyleClient({
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`)
+      // Keep the AI-resolved occasion so "more"/"reshuffle" and the look detail
+      // reuse it rather than re-classifying (or reverting to the chip's guess).
+      if (inferOccasion && typeof data.occasion === 'string') {
+        lastReq.current = { ...lastReq.current, occasion: data.occasion }
+      }
       return (data.outfits ?? []) as Look[]
     },
     [],
@@ -133,17 +147,19 @@ export function StyleClient({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  const lastReq = useRef<{ occasion: string; styleQuery?: string }>({ occasion: 'casual' })
-
   async function styleMe() {
     const q = QUICK.find((x) => x.label === quick)
+    // The chip's occasion is only a starting guess. When they typed something,
+    // the server has the AI read the whole request ("Rainy Monday" + "client
+    // meeting" is work, not casual) — occasion drives the tag top-up and which
+    // past skips count, so it has to be right, not just the wording.
     const occasion = q?.occasion ?? 'casual'
     const styleQuery = [quick, prompt.trim()].filter(Boolean).join(', ') || undefined
     lastReq.current = { occasion, styleQuery }
     setGenerating(true)
     setGenError(null)
     try {
-      const got = await fetchLooks(occasion, styleQuery)
+      const got = await fetchLooks(occasion, styleQuery, false, Boolean(prompt.trim()))
       setLooks(got)
       setView('deck')
     } catch (e) {

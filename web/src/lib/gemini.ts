@@ -1,6 +1,7 @@
 import { GoogleGenerativeAI, SchemaType, Schema } from '@google/generative-ai'
 import OpenAI from 'openai'
 import { withTimeout } from './timeout'
+import { OCCASION_VALUES, isOccasion, type Occasion } from './occasion'
 
 // Hard ceiling for a single LLM round-trip so a stalled provider can't hold the
 // serverless function open until the platform force-kills it (routes set
@@ -166,12 +167,12 @@ function parseJsonOrThrow<T>(text: string, label: string): T {
 }
 
 // Vision tagging via OpenRouter. Needs a multimodal model — defaults to
-// OPENROUTER_VISION_MODEL, else OPENROUTER_MODEL, else Gemini Flash.
+// OPENROUTER_VISION_MODEL, else OPENROUTER_MODEL, else Gemini 3.5 Flash Lite.
 async function extractViaOpenRouter(imageBuffer: Buffer, mimeType: string): Promise<ItemAttributes> {
   const model =
     process.env.OPENROUTER_VISION_MODEL ||
     process.env.OPENROUTER_MODEL ||
-    'google/gemini-2.5-flash'
+    'google/gemini-3.5-flash-lite'
   const dataUrl = `data:${mimeType};base64,${imageBuffer.toString('base64')}`
   const system = `${SYSTEM}
 
@@ -508,7 +509,7 @@ export async function composeOutfits(
     '[stylist] provider check — OpenRouter key present:',
     !!process.env.OPENROUTER_API_KEY,
     '· model:',
-    process.env.OPENROUTER_MODEL ?? '(default gemini-2.5-flash)',
+    process.env.OPENROUTER_MODEL ?? '(default gemini-3.5-flash-lite)',
   )
 
   // Prefer OpenRouter when configured, but NEVER let it take the whole feature
@@ -556,7 +557,7 @@ async function composeViaOpenRouter(
   candidates: OutfitCandidate[],
   ctx: ComposeCtx,
 ): Promise<ComposedOutfit[]> {
-  const model = process.env.OPENROUTER_MODEL || 'google/gemini-2.5-flash'
+  const model = process.env.OPENROUTER_MODEL || 'google/gemini-3.5-flash-lite'
   const system = `${COMPOSE_SYSTEM}
 
 Return ONLY a valid JSON object of exactly this shape — no markdown fences, no prose:
@@ -576,4 +577,72 @@ Return ONLY a valid JSON object of exactly this shape — no markdown fences, no
   const text = res.choices[0]?.message?.content ?? ''
   const parsed = JSON.parse(extractJson(text)) as { outfits: ComposedOutfit[] }
   return parsed.outfits ?? []
+}
+// --- Occasion classification ---------------------------------------------------
+// Turns a free-text request ("cousin's sangeet, want to dance", "pitch to a VC")
+// into ONE canonical occasion. Needed BEFORE composition: occasion drives the
+// tag top-up (items.occasions @> [occasion]) and scopes which past skips count,
+// so it can't be left to the stylist to interpret inside the compose call.
+// Small, deterministic call with a short timeout — callers fall back to keyword
+// rules (lib/occasion.ts) if it fails, so a request never breaks over it.
+const OCCASION_TIMEOUT_MS = 8_000
+
+const OCCASION_SYSTEM = `You classify what a person is getting dressed for. Read their request and pick exactly ONE occasion from this list:
+${OCCASION_VALUES.join(' | ')}
+
+Guidance:
+- casual: everyday, brunch, coffee, errands, college, hanging out
+- work: office days, meetings, client meetings, workday — anything routine at work
+- formal: only genuinely formal events — interviews, investor pitches, black-tie, ceremonies, funerals. A regular meeting is work, not formal
+- party: nights out, clubs, drinks, birthdays, concerts, rooftop or dressy evenings out with friends
+- date: romantic plans, anniversaries, meeting a partner's family
+- ethnic: Indian festivals and functions (Diwali, Eid, puja, mehendi, sangeet, haldi, weddings) or explicitly traditional wear
+- travel: flights, airports, road trips, sightseeing
+- beach: beach, pool, resort
+- gym: workouts, sport, yoga, hiking
+- loungewear: staying home, WFH, sleeping, lazy days
+Pick the single best fit for what they will actually be DOING. If nothing fits, use casual.
+
+Return ONLY JSON: {"occasion":"<one value from the list>"}`
+
+/** Classify a styling request into one canonical occasion. Throws on failure. */
+export async function classifyOccasion(text: string): Promise<Occasion> {
+  const prompt = `Request: ${text.slice(0, 300)}`
+  let raw: string
+  if (process.env.OPENROUTER_API_KEY) {
+    try {
+      const res = await openrouter().chat.completions.create(
+        {
+          model: process.env.OPENROUTER_MODEL || 'google/gemini-3.5-flash-lite',
+          temperature: 0,
+          messages: [
+            { role: 'system', content: OCCASION_SYSTEM },
+            { role: 'user', content: prompt },
+          ],
+        },
+        { timeout: OCCASION_TIMEOUT_MS },
+      )
+      raw = res.choices[0]?.message?.content ?? ''
+      return parseOccasion(raw)
+    } catch (err) {
+      console.error(
+        '[occasion] OpenRouter failed, falling back to Gemini:',
+        err instanceof Error ? err.message : err,
+      )
+    }
+  }
+  const model = genAI().getGenerativeModel({
+    model: GEMINI_MODEL,
+    generationConfig: { responseMimeType: 'application/json', temperature: 0 },
+    systemInstruction: OCCASION_SYSTEM,
+  })
+  const result = await withTimeout(model.generateContent(prompt), OCCASION_TIMEOUT_MS, 'Gemini occasion')
+  return parseOccasion(result.response.text())
+}
+
+function parseOccasion(text: string): Occasion {
+  const p = parseJsonOrThrow<{ occasion?: string }>(text, 'occasion')
+  const v = p.occasion?.trim().toLowerCase()
+  if (!isOccasion(v)) throw new Error(`occasion out of vocabulary: ${String(p.occasion)}`)
+  return v
 }

@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
-import { composeOutfits, embedText } from '@/lib/gemini'
+import { composeOutfits, embedText, classifyOccasion } from '@/lib/gemini'
+import { inferOccasion } from '@/lib/occasion'
 import { getSignedUrls } from '@/lib/storage'
 import { buildTasteContext, buildSegmentContext } from '@/lib/taste'
 import { getWeather, coordsFromRequest } from '@/lib/weather'
@@ -119,13 +120,16 @@ export async function POST(req: Request) {
     mode?: string
     dayStart?: string
     avoidCombos?: unknown
+    /** Set when the user typed a prompt: let the AI decide the occasion from it. */
+    inferOccasion?: boolean
   }
   try {
     body = await req.json()
   } catch {
     return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 })
   }
-  const { occasion, season, weather, mode, dayStart } = body
+  const { season, weather, mode, dayStart } = body
+  let occasion = body.occasion
 
   // Pairings the user just swiped away, sent by the client and therefore untrusted:
   // clamp the shape and size before it reaches a prompt. Session-only — nothing here
@@ -150,6 +154,21 @@ export async function POST(req: Request) {
       { error: 'Too many requests. Please slow down.' },
       { status: 429, headers: { 'Retry-After': String(rl.retryAfter) } },
     )
+  }
+
+  // A typed prompt ("cousin's sangeet", "pitch to investors") gets its occasion
+  // from the AI, not from whatever chip happened to be tapped. Occasion is load-
+  // bearing below — tag top-up and skip scoping key off it — so it has to be
+  // resolved before retrieval. Keyword rules are the fallback if the call fails;
+  // the client's occasion is the last resort. The resolved value is returned so
+  // "more"/"reshuffle" reuse it instead of paying for another classification.
+  if (body.inferOccasion && styleQuery?.trim() && mode !== 'daily') {
+    try {
+      occasion = await classifyOccasion(styleQuery)
+    } catch (err) {
+      console.warn('occasion classify failed, using keyword rules:', err instanceof Error ? err.message : err)
+      occasion = inferOccasion(styleQuery) ?? occasion
+    }
   }
 
   // The Style home's auto "today's look". Tagged source='daily' so it is excluded
@@ -410,7 +429,7 @@ export async function POST(req: Request) {
       items: o.items,
     }))
 
-    return NextResponse.json({ outfits })
+    return NextResponse.json({ outfits, occasion })
   } catch (err) {
     console.error('recommend error:', err)
     return NextResponse.json({ error: 'Something went wrong composing your outfits.' }, { status: 500 })
