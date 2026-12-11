@@ -4,9 +4,10 @@ import { createClient } from '@/lib/supabase/server'
 import { downloadFromStorage, uploadToStorage, deleteFromStorage } from '@/lib/storage'
 import { extractAttributes, generateProductImage, embedText, itemEmbedText } from '@/lib/gemini'
 import { MAX_IMAGE_BYTES, sniffedImageType } from '@/lib/imageValidation'
+import { rateLimit } from '@/lib/rateLimit'
 
-// Vercel hobby tier caps server functions at 60s. Generative extraction (nano
-// banana) + Gemini tagging + embedding can add up, so we ask for the full window.
+// Vercel hobby tier caps server functions at 60s. Two tagging passes + generative
+// extraction (nano banana) + embedding can add up, so we ask for the full window.
 export const maxDuration = 60
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -42,6 +43,17 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
   }
 
+  // Each upload fans out to a vision model, an image generation (the costly
+  // part) and an embedding, so cap per-user volume like /api/recommend does.
+  // Generous enough for a real closet-building batch (uploads run one by one).
+  const rl = rateLimit(`items-process:${user.id}`, 30, 10 * 60_000)
+  if (!rl.ok) {
+    return NextResponse.json(
+      { error: 'Too many uploads at once. Please wait a few minutes and try again.' },
+      { status: 429, headers: { 'Retry-After': String(rl.retryAfter) } },
+    )
+  }
+
   try {
     // 1. Download the raw image from storage (server-side, service role)
     const rawImage = await downloadFromStorage(rawKey)
@@ -52,17 +64,43 @@ export async function POST(req: Request) {
     if (rawImage.length > MAX_IMAGE_BYTES) {
       return NextResponse.json({ error: 'Image is too large' }, { status: 413 })
     }
-    if (!sniffedImageType(rawImage)) {
+    const mimeType = sniffedImageType(rawImage)
+    if (!mimeType) {
       return NextResponse.json({ error: 'Unsupported or invalid image file' }, { status: 415 })
     }
 
-    // 2. Extraction: nano banana regenerates a clean product photo of the
+    // 2. Tag the RAW photo first. This doubles as the "is it clothing?" gate, and
+    //    it runs BEFORE nano banana on purpose: generation is the expensive step
+    //    (~$0.04/image), so a selfie or a photo of the cat must be rejected
+    //    before we pay for it. The tagger prompt already focuses on the single
+    //    main garment and ignores body/background. These tags are the fallback;
+    //    step 3b re-tags the clean product shot when generation succeeds.
+    const gateAttrs = await extractAttributes(rawImage, mimeType)
+
+    // Gate: if the vision model decided this isn't a wearable item, reject it and
+    // remove the raw upload so a stray photo doesn't leave an orphan behind.
+    if (!gateAttrs.is_clothing) {
+      await deleteFromStorage([rawKey])
+      return NextResponse.json(
+        {
+          error:
+            gateAttrs.reject_reason ||
+            "That doesn't look like a clothing item — try a clear photo of a single garment.",
+          notClothing: true,
+        },
+        { status: 422 },
+      )
+    }
+
+    // 3. Extraction: nano banana regenerates a clean product photo of the
     //    garment. If generation fails, fall back to the user's raw photo
     //    (normalised to PNG, EXIF-rotated) so an upload never breaks — worst
     //    case the stored image is the as-worn photo until it's re-processed.
     let cleanedImage: Buffer
+    let generated = false
     try {
-      cleanedImage = await generateProductImage(rawImage)
+      cleanedImage = await generateProductImage(rawImage, mimeType)
+      generated = true
     } catch (e) {
       console.warn(
         'nano banana extraction failed, using raw photo:',
@@ -71,27 +109,31 @@ export async function POST(req: Request) {
       cleanedImage = await sharp(rawImage).rotate().png().toBuffer()
     }
 
-    // 3. Upload the cleaned PNG to storage
+    // 3b. Re-tag the clean product shot. With the body, background and stray
+    //     garments (e.g. leggings) gone, the tagger reads the garment far more
+    //     accurately — this is what fixes as-worn mislabels like a paisley
+    //     kurti coming back as a plain "Top". Only worth it when generation
+    //     actually produced a new image (the fallback IS the raw photo we just
+    //     tagged). Best-effort: any failure keeps the raw-photo tags. The
+    //     clothing gate already passed, so if this pass says "not clothing"
+    //     (a generation glitch, not a junk upload) we keep the raw tags too.
+    let attrs = gateAttrs
+    if (generated) {
+      try {
+        const refined = await extractAttributes(cleanedImage, 'image/png')
+        if (refined.is_clothing) attrs = refined
+        else console.warn('items/process: cleaned image tagged not-clothing; keeping raw-photo tags')
+      } catch (e) {
+        console.warn(
+          'items/process: re-tagging cleaned image failed, keeping raw-photo tags:',
+          e instanceof Error ? e.message : e,
+        )
+      }
+    }
+
+    // 4. Upload the cleaned PNG to storage
     const cleanedKey = `${user.id}/cleaned/${itemId}.png`
     await uploadToStorage(cleanedKey, cleanedImage, 'image/png')
-
-    // 4. Send the cleaned PNG to Gemini for structured attributes
-    const attrs = await extractAttributes(cleanedImage)
-
-    // Gate: if the vision model decided this isn't a wearable item, reject it and
-    // clean up the storage we wrote so a stray upload doesn't leave orphans.
-    if (!attrs.is_clothing) {
-      await deleteFromStorage([rawKey, cleanedKey])
-      return NextResponse.json(
-        {
-          error:
-            attrs.reject_reason ||
-            "That doesn't look like a clothing item — try a clear photo of a single garment.",
-          notClothing: true,
-        },
-        { status: 422 },
-      )
-    }
 
     // 5. Embed the garment's text description (768-dim, Gemini) — this is the
     // search vector. Best-effort: if it fails the item still saves and stays

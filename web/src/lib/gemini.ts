@@ -108,12 +108,15 @@ export interface ItemAttributes {
   description: string
 }
 
-export async function extractAttributes(pngBuffer: Buffer): Promise<ItemAttributes> {
+export async function extractAttributes(
+  imageBuffer: Buffer,
+  mimeType = 'image/png',
+): Promise<ItemAttributes> {
   // Run tagging through OpenRouter when configured, falling back to Gemini on
   // any failure so adding items can never fully break.
   if (process.env.OPENROUTER_API_KEY) {
     try {
-      return await extractViaOpenRouter(pngBuffer)
+      return await extractViaOpenRouter(imageBuffer, mimeType)
     } catch (err) {
       console.error(
         '[tagging] OpenRouter failed, falling back to Gemini:',
@@ -121,10 +124,10 @@ export async function extractAttributes(pngBuffer: Buffer): Promise<ItemAttribut
       )
     }
   }
-  return extractViaGemini(pngBuffer)
+  return extractViaGemini(imageBuffer, mimeType)
 }
 
-async function extractViaGemini(pngBuffer: Buffer): Promise<ItemAttributes> {
+async function extractViaGemini(imageBuffer: Buffer, mimeType: string): Promise<ItemAttributes> {
   const model = genAI().getGenerativeModel({
     model: GEMINI_MODEL,
     generationConfig: {
@@ -136,7 +139,7 @@ async function extractViaGemini(pngBuffer: Buffer): Promise<ItemAttributes> {
   })
   const result = await withTimeout(
     model.generateContent([
-      { inlineData: { mimeType: 'image/png', data: pngBuffer.toString('base64') } },
+      { inlineData: { mimeType, data: imageBuffer.toString('base64') } },
       { text: 'Extract the attributes of this clothing item.' },
     ]),
     LLM_TIMEOUT_MS,
@@ -164,12 +167,12 @@ function parseJsonOrThrow<T>(text: string, label: string): T {
 
 // Vision tagging via OpenRouter. Needs a multimodal model — defaults to
 // OPENROUTER_VISION_MODEL, else OPENROUTER_MODEL, else Gemini Flash.
-async function extractViaOpenRouter(pngBuffer: Buffer): Promise<ItemAttributes> {
+async function extractViaOpenRouter(imageBuffer: Buffer, mimeType: string): Promise<ItemAttributes> {
   const model =
     process.env.OPENROUTER_VISION_MODEL ||
     process.env.OPENROUTER_MODEL ||
     'google/gemini-2.5-flash'
-  const dataUrl = `data:image/png;base64,${pngBuffer.toString('base64')}`
+  const dataUrl = `data:${mimeType};base64,${imageBuffer.toString('base64')}`
   const system = `${SYSTEM}
 
 Return ONLY a valid JSON object with these keys: is_clothing (boolean), reject_reason (string, only when is_clothing is false), category, subcategory, colors (array of strings), pattern, fabric, fit, sleeve_length, neck_type, occasions (array), seasons (array), features (array), description. No markdown, no prose.`
@@ -238,11 +241,14 @@ Strict requirements:
  * the response) so callers can fall back to the masking cutout — a failed
  * generation must never block an upload.
  */
-export async function generateProductImage(imageBuffer: Buffer): Promise<Buffer> {
+export async function generateProductImage(
+  imageBuffer: Buffer,
+  mimeType = 'image/jpeg',
+): Promise<Buffer> {
   const key = process.env.OPENROUTER_API_KEY
   if (!key) throw new Error('OPENROUTER_API_KEY is not set')
 
-  const dataUrl = `data:image/jpeg;base64,${imageBuffer.toString('base64')}`
+  const dataUrl = `data:${mimeType};base64,${imageBuffer.toString('base64')}`
   const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
     method: 'POST',
     headers: {
